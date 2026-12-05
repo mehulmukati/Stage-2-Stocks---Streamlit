@@ -114,7 +114,7 @@ def backtest_results(params: dict):
     from backtest_provenance import result_calculations_current
 
     if result is not None and (
-        result.get("source_revisions") != shared_market.source_revisions()
+        result.get("source_revisions") != shared_market.market_source_revisions()
         or result.get("equity_policy_version") != shared_market.EQUITY_POLICY_VERSION
         or result.get("accounting_version") != ACCOUNTING_VERSION
         or not result_calculations_current(result)
@@ -173,6 +173,16 @@ def backtest_results(params: dict):
 
     nav_df = result["nav"]
     stats_df = result["stats"]
+    if not nav_df.empty:
+        from data_backtest import BENCHMARK_TICKERS
+
+        stale_benchmarks = []
+        for name in BENCHMARK_TICKERS:
+            last = nav_df[name].last_valid_index() if name in nav_df else None
+            if last != nav_df.index[-1]:
+                stale_benchmarks.append(f"{name} ({last:%Y-%m-%d})" if last is not None else f"{name} (unavailable)")
+        if stale_benchmarks:
+            st.caption("Benchmarks missing a close on the last portfolio date: " + ", ".join(stale_benchmarks))
 
     avg_turnover = result.get("avg_turnover_pct", 0.0)
     total_cost_drag = result.get("total_cost_drag_pct", 0.0)

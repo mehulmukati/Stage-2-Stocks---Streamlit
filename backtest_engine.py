@@ -1588,7 +1588,7 @@ def run_backtest(
 
     # ── attach benchmarks ──
     for label, series in benchmarks.items():
-        s = series.reindex(trading_days).ffill(limit=5).dropna()
+        s = series.reindex(trading_days).dropna()
         if s.empty:
             continue
         nav_df[label] = (s / s.iloc[0]) * 100

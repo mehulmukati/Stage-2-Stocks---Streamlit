@@ -621,7 +621,7 @@ def stage2_results(selected_indices: list[str], rsi_toggle: bool, show_illiquid:
 
 
 def _load_breadth_compositions(modified_ns=None) -> pd.DataFrame:
-    return shared_market.load_snapshot().membership.copy()
+    return shared_market.load_snapshot(include_indices=False).membership.copy()
 
 
 def render_stage2_breadth(selected_indices: list[str]) -> None:
@@ -636,7 +636,7 @@ def render_stage2_breadth(selected_indices: list[str]) -> None:
 
     with st.spinner("Loading historical Stage 2 classifications…"):
         try:
-            breadth_snapshot = shared_market.load_snapshot()
+            breadth_snapshot = shared_market.load_snapshot(include_indices=False)
             scores, from_disk_cache = load_breadth_score_history(snapshot=breadth_snapshot)
         except Exception as exc:
             logging.exception("Could not calculate Stage 2 breadth")

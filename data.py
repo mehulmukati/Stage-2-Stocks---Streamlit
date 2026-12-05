@@ -91,7 +91,7 @@ def check_data_freshness() -> list[tuple[str, str]]:
     repo = os.path.dirname(os.path.abspath(__file__))
 
     try:
-        snapshot = shared_market.load_snapshot()
+        snapshot = shared_market.load_snapshot(include_indices=False)
         verified = snapshot.membership.attrs.get("verified_at")
         if not verified:
             issues.append(("warning", "Constituent verification time is unavailable."))
@@ -141,7 +141,7 @@ def check_data_freshness() -> list[tuple[str, str]]:
 # CONSTITUENTS
 # ──────────────────────────────────────────────
 def _load_constituents(as_of_date=None) -> dict:
-    return shared_market.load_snapshot(as_of_date or _get_target_key()).constituents()
+    return shared_market.load_snapshot(as_of_date or _get_target_key(), include_indices=False).constituents()
 
 
 def _write_parquet_atomic(df: pd.DataFrame, path: str) -> None:
@@ -167,7 +167,7 @@ _screener_baseline: pd.DataFrame | None = None
 
 
 def _load_screener_baseline() -> pd.DataFrame:
-    snapshot = shared_market.load_snapshot()
+    snapshot = shared_market.load_snapshot(include_indices=False)
     return snapshot.equity_prices().drop(columns="series_type")
 
 
@@ -304,7 +304,7 @@ def _sync_ohlcv_to_parquet(all_symbols, force_download=False, target_date=None, 
 def _load_and_score(constituents, for_momentum, emit=_NOOP_EMIT, as_of_date=None, snapshot=None):
     from backtest_engine import latest_tradable_date, trading_session_age
 
-    snapshot = snapshot or shared_market.load_snapshot(as_of_date or _get_target_key())
+    snapshot = snapshot or shared_market.load_snapshot(as_of_date or _get_target_key(), include_indices=False)
     target = pd.Timestamp(as_of_date or _get_target_key())
     all_symbols = {s for values in constituents.values() for s in values}
     emit("info", f"Preparing price histories for {len(all_symbols):,} stocks.")
@@ -353,7 +353,7 @@ def _load_and_score(constituents, for_momentum, emit=_NOOP_EMIT, as_of_date=None
         metrics["Index"] = next((i for i, syms in constituents.items() if symbol in syms), "Unknown")
         results.append(metrics)
     result = pd.DataFrame(results)
-    result.attrs["source_revisions"] = snapshot.revisions
+    result.attrs["source_revisions"] = snapshot.revisions[:2]
     result.attrs["as_of_date"] = str(target.date())
     result.attrs["equity_policy_version"] = EQUITY_POLICY_VERSION
     if for_momentum:
@@ -442,7 +442,7 @@ def _fetch_chart_data_for_target(symbol: str, target_date: str) -> pd.DataFrame:
     clean = symbol.strip().upper()
     if not _VALID_TICKER_RE.match(clean):
         return pd.DataFrame()
-    snapshot = shared_market.load_snapshot(target_date)
+    snapshot = shared_market.load_snapshot(target_date, include_indices=False)
     observations = snapshot.ohlcv([clean]).get(clean, pd.DataFrame())
     return (
         session_frame(observations, snapshot.trading_calendar(), target_date)
@@ -516,9 +516,9 @@ def screener_freshness(frame, target_date):
 
 def resolve_screener_data(for_momentum=False, emit=_NOOP_EMIT, as_of_date=None):
     target_key = str(pd.Timestamp(as_of_date).date()) if as_of_date is not None else _get_target_key()
-    snapshot = shared_market.load_snapshot(target_key)
+    snapshot = shared_market.load_snapshot(target_key, include_indices=False)
     kind = "momentum" if for_momentum else "stage2"
-    key = (target_key, snapshot.revisions, EQUITY_POLICY_VERSION, calculation_revision() if for_momentum else None)
+    key = (target_key, snapshot.revisions[:2], EQUITY_POLICY_VERSION, calculation_revision() if for_momentum else None)
     with _cache_lock:
         hit = _score_cache[kind]
         if hit.get("key") == key and hit.get("data") is not None:

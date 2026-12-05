@@ -127,13 +127,14 @@ class BenchmarkLoadResult:
     actual_latest_date: str | None
     status: str
     missing: list[str] = field(default_factory=list)
+    latest_dates: dict[str, str | None] = field(default_factory=dict)
 
 
 # ──────────────────────────────────────────────
 # Compositions (backtest-specific parquet; constituents shared via data.py)
 # ──────────────────────────────────────────────
 def load_compositions(snapshot=None) -> pd.DataFrame:
-    return (snapshot or shared_market.load_snapshot()).membership
+    return (snapshot or shared_market.load_snapshot(include_indices=False)).membership
 
 
 def load_quant_ohlcv_snapshot(emit=_NOOP_EMIT, snapshot=None) -> OHLCVLoadResult:
@@ -159,7 +160,7 @@ def load_quant_ohlcv_snapshot(emit=_NOOP_EMIT, snapshot=None) -> OHLCVLoadResult
 
 
 def _ensure_baseline_ohlcv(emit=_NOOP_EMIT) -> pd.DataFrame:
-    snapshot = shared_market.load_snapshot()
+    snapshot = shared_market.load_snapshot(include_indices=False)
     return snapshot.equity_prices().drop(columns="series_type")
 
 
@@ -279,7 +280,7 @@ def _assess_ohlcv_freshness(
 def load_ohlcv_for_backtest(emit=_NOOP_EMIT, required_symbols=None, refresh=False, snapshot=None) -> OHLCVLoadResult:
     # refresh is retained for callers but readers never perform upstream requests.
     try:
-        snapshot = snapshot or shared_market.load_snapshot()
+        snapshot = snapshot or shared_market.load_snapshot(include_indices=False)
         target_key = str(snapshot.as_of.date()) if snapshot.as_of is not None else _get_target_key()
         base = snapshot.equity_prices(as_of=target_key).drop(columns="series_type")
         base = base[base.date <= pd.Timestamp(target_key)]
@@ -289,7 +290,7 @@ def load_ohlcv_for_backtest(emit=_NOOP_EMIT, required_symbols=None, refresh=Fals
             # Preserve revision-bound field certificates through the app's
             # compatibility loader; do not rebuild unscoped frames from Close.
             result.symbol_data = snapshot.ohlcv(as_of=target_key)
-        result.source_revisions = snapshot.revisions
+        result.source_revisions = snapshot.stock_revisions
         result.earliest_price_date = str(base.date.min().date()) if not base.empty else None
         if result.is_fresh:
             result.refresh_status = "fresh"
@@ -306,21 +307,22 @@ def load_ohlcv_for_backtest(emit=_NOOP_EMIT, required_symbols=None, refresh=Fals
 def load_benchmark_series(with_status=False, refresh=False, snapshot=None):
     snapshot = snapshot or shared_market.load_snapshot()
     target_key = str(snapshot.as_of.date()) if snapshot.as_of is not None else _get_target_key()
-    result = snapshot.series("index_price", list(BENCHMARK_TICKERS))
-    missing = sorted(
-        label
-        for label in BENCHMARK_TICKERS
-        if label not in result or result[label].index.max() < pd.Timestamp(target_key)
-    )
-    actual = (
-        min((s.index.max() for s in result.values()), default=None) if len(result) == len(BENCHMARK_TICKERS) else None
-    )
+    result = {
+        name: series.loc[:target_key]
+        for name, series in snapshot.series("index_price", list(BENCHMARK_TICKERS)).items()
+    }
+    latest_dates = {
+        name: str(result[name].index.max().date()) if name in result and not result[name].empty else None
+        for name in BENCHMARK_TICKERS
+    }
+    missing = sorted(name for name, day in latest_dates.items() if day != target_key)
     loaded = BenchmarkLoadResult(
         result,
         target_key,
-        str(actual.date()) if actual is not None else None,
+        min(latest_dates.values()) if all(latest_dates.values()) else None,
         "fresh" if not missing else "partial",
         missing,
+        latest_dates,
     )
     loaded.source_revisions = snapshot.revisions
     return loaded if with_status else result

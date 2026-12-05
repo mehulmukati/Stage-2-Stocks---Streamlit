@@ -158,7 +158,7 @@ def render_portfolio_lab(params: dict) -> None:
     import market_data as shared_market
 
     if result is not None and (
-        result.get("source_revisions") != shared_market.source_revisions()
+        result.get("source_revisions") != shared_market.market_source_revisions()
         or result.get("equity_policy_version") != shared_market.EQUITY_POLICY_VERSION
     ):
         st.session_state.pop("quant_portfolio_cached_result", None)

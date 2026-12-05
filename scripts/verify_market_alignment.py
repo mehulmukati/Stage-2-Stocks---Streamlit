@@ -17,7 +17,7 @@ from momentum_ranking import rank_momentum_frame
 
 
 def verify(as_of, output=None):
-    snapshot = md.load_snapshot(as_of)
+    snapshot = md.load_snapshot(as_of, include_indices=False)
     constituents = snapshot.constituents()
     screen = data._load_and_score(constituents, True, as_of_date=as_of, snapshot=snapshot)
     loaded = db.load_ohlcv_for_backtest(snapshot=snapshot)

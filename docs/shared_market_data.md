@@ -1,10 +1,11 @@
 # Shared market data
 
-The application has two authoritative market-data files:
+The application uses these authoritative market-data files.
 
 | File | Contents | Owner |
 |---|---|---|
-| `data/screener_ohlcv.parquet` | Full retained equity OHLCV, adjusted ETF quotes, price indices, imported TRI and labeled cash proxy | `scripts/refresh_market_data.py` |
+| `data/screener_ohlcv.parquet` | Equity OHLCV, adjusted ETF quotes and labeled cash proxy | `scripts/refresh_market_data.py` |
+| `data/market_indices.parquet` | Price indices and imported NSE total-return indices (TRI) | Daily price refresh and `scripts/build_dual_momentum_tri.py` |
 | `data/constituents.parquet` | Complete dated membership snapshots, including historical membership | `scripts/refresh_constituents.py`; explicit historical reconstruction |
 
 ## Dhan price publication
@@ -28,21 +29,24 @@ through yfinance, including stocks, ETFs and price indices. Missing credentials,
 authentication and connectivity failures also allow Yahoo fallback. Successful
 Dhan quotes keep priority; stale Yahoo responses cannot replace newer accepted
 data. Per-provider errors and accepted fallback series remain in the publication
-diagnostics. The existing 94% constituent coverage and
-three required benchmarks must pass when `--require-coverage` is supplied, as in
-the scheduled recovery workflow.
+diagnostics. `--require-coverage` applies the 94% gate to current constituents.
+The index file publishes accepted series independently. Missing core indices
+are reported for recovery, with each index's actual last observation date.
 
-Each series records its provider and adjustment policy in Parquet metadata.
-Changing provider requires a full history response even when the overlap agrees.
-An incomplete replacement retains the prior series, including during fallback;
-latest quotes are never spliced across incompatible adjustment histories.
+Parquet metadata records the history provider, its adjustment policy and the
+provider of the latest accepted observations. A compatible overlap permits an
+incremental append. A disagreement triggers a full history check for that series.
+An incomplete repair retains the prior history and records a pending rebuild.
 Dhan is attempted first again on subsequent refreshes. History previously accepted
 from Yahoo may remain for unmapped, delisted or rejected instruments. An explicit
 `--provider yahoo` refresh uses the same provider-change checks. Dhan's dividend
 and demerger treatment should be evaluated before comparing new rankings with
 earlier Yahoo-based strategy results.
 
-`market_data.load_snapshot(as_of)` pins both file revisions for a calculation. Screeners, charts, Momentum replay, Live Signal, breadth and Quant Portfolio use these readers. Dual Momentum reads its explicitly typed series from the same price file. Page reads never fetch vendor data or fall back to another price/membership file.
+`market_data.load_snapshot(as_of)` pins the source revisions for a calculation.
+Stock-only readers use equity and membership revisions. Benchmark comparisons
+also record the index revision and use observed index prices through the cutoff.
+Dual Momentum reads its explicitly typed ETF and TRI series through the same reader.
 
 ## Date and revision contract
 
@@ -133,7 +137,12 @@ verification data.
 
 ## Publication and scheduling
 
-The GitHub Actions workflow starts its daily refresh schedule at **19:45 IST** and supports manual dispatch. GitHub may start scheduled runs later. When recovery is needed, it verifies current NSE constituents, runs the shared pricing publisher and commits accepted changes to the two files together. The workflow and local refreshes using `--require-coverage` require tradable target-session prices for at least **94% of current constituents** and target-session prices for all three Live Signal benchmarks. The publisher checks coverage before writing the price file. GitHub concurrency and a local publisher lock serialize writers. Each file replacement validates data, checks the expected prior revision and publishes atomically. A failed download never erases accepted history. Partial failures and actual coverage are embedded in the file metadata and shown through the shared readers.
+The GitHub Actions workflow starts its daily refresh schedule at **19:45 IST**
+and supports manual dispatch. The stock and index steps have independent
+outcomes. The workflow commits each accepted change before reporting unresolved
+failures. When a stock candidate is below 94%, recovery stores accepted
+observations in a checkpoint scoped to the session and stock revision. Each
+published file is replaced atomically after validation and a revision check.
 
 ```sh
 python scripts/refresh_constituents.py
@@ -150,7 +159,8 @@ Pricing refreshes use each instrument's own coverage and overlapping sessions. A
 
 Generate Signal reads the accepted shared revision. It does not fetch prices. To repair stale prices, run the shared publisher (locally) or the Refresh Shared Market Data workflow (for the hosted app), then generate the signal again.
 
-TRI CSVs are source ingestion inputs, imported by `scripts/build_dual_momentum_tri.py` into the shared price file. ETF prices, TRI and price indices are distinct series types. RBI repo-rate inputs are auxiliary rate assumptions for the labeled cash proxy, whose generated price history lives in the same price file. Holiday and corporate-action calendars are auxiliary reference data, not competing market-price or membership stores.
+The NSE TRI importer writes TRI rows to `market_indices.parquet` and retains
+daily index prices. The labeled cash proxy stays in `screener_ohlcv.parquet`.
 
 Scheduled recovery keeps seeking all requested target-session series within its
 existing retry window, even after the 94% acceptance threshold passes. It skips
@@ -164,6 +174,18 @@ The workflow changes are local until pushed/deployed. No remote workflow run or 
 
 ## Migration and recovery
 
+The first refresh workflow on the new code partitions the accepted upstream
+price file before fetching any prices. It validates that the split preserves
+the existing observations and records the original revision in both files.
+The equivalent local command is
+
+```sh
+python scripts/migrate_market_data.py --split-prices
+```
+
+Use the last pre-split Git revision of the workflow, readers and data for a
+layout rollback.
+
 The offline migration uses the legacy replay baseline plus its delta as overlap priority, with screener rows filling absent keys and compatible missing candle fields. It preserves the historical union, logs every conflicting close and flags adjustment histories requiring a vendor rebuild. The original files are copied to `outputs/market_data_migration/*.before` before publication. The original legacy files remain migration/recovery inputs and have no active reader path.
 
 The migration is guarded against rerunning over an already accepted shared store:
@@ -174,4 +196,6 @@ python scripts/migrate_market_data.py --effective-date 2026-09-30 --effective-so
 
 The September 30 date is sourced from the NSE index review announcement; the existing historical snapshots are preserved. A historical reconstruction writes missing dated snapshots into the shared constituent file and preserves accepted current snapshots.
 
-If a publication fails, the last accepted file remains active. Inspect its metadata and rerun the same publisher. Do not create a page-specific delta or fallback store. A stale lock is never silently stolen: inspect the recorded PID and remove the lock only after confirming that its publisher has stopped. For recovery, stop publishers and restore the explicitly saved source pair, then verify both revisions before reopening readers.
+If a publication fails, that dataset keeps its last accepted file. Inspect its
+metadata and rerun the publisher. A stale lock records the publisher PID.
+Confirm that process has stopped before removing the lock.

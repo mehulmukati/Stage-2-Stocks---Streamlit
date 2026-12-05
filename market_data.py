@@ -1,4 +1,4 @@
-"""The two authoritative market files. Readers never download or choose a fallback.
+"""Authoritative market files. Readers never download or choose a fallback.
 
 Parquet metadata carries revision/provenance; process caches follow file revisions.
 Only the shared publisher and the explicit migration command may write these files.
@@ -34,8 +34,10 @@ from equity_data import (
 
 ROOT = Path(__file__).resolve().parent
 PRICE_PATH = ROOT / "data" / "screener_ohlcv.parquet"
+INDEX_PATH = ROOT / "data" / "market_indices.parquet"
 MEMBERSHIP_PATH = ROOT / "data" / "constituents.parquet"
 PRICE_COLUMNS = ["symbol", "date", "Open", "High", "Low", "Close", "Volume", "series_type"]
+INDEX_SERIES = frozenset({"index_price", "index_tri"})
 DISPLAY_NAMES = {
     "NIFTY50": "Nifty 50",
     "NIFTYNEXT50": "Nifty Next 50",
@@ -92,10 +94,13 @@ def _read(path: Path | str) -> tuple[pd.DataFrame, dict]:
         return df, meta
 
 
-def source_revisions() -> tuple[str, str]:
+def source_revisions(include_indices=False) -> tuple[str, ...]:
     # Read only the footers for lightweight page/session cache invalidation.
     revisions = []
-    for path in (PRICE_PATH, MEMBERSHIP_PATH):
+    paths = [PRICE_PATH, MEMBERSHIP_PATH]
+    if include_indices and INDEX_PATH.is_file():
+        paths.append(INDEX_PATH)
+    for path in paths:
         metadata = read_footer(path).metadata or {}
         revision = json.loads(metadata.get(b"market_data", b"{}")).get("revision")
         if not revision:
@@ -104,8 +109,23 @@ def source_revisions() -> tuple[str, str]:
     return tuple(revisions)
 
 
-def revision_label(revisions: tuple[str, str]) -> str:
-    return f"Prices {revisions[0][:12]} · Constituents {revisions[1][:12]}"
+def market_source_revisions() -> tuple[str, ...]:
+    """Include index provenance for calculations that read the index store."""
+    if INDEX_PATH.is_file():
+        return source_revisions(include_indices=True)
+    return source_revisions()
+
+
+def load_index_prices() -> tuple[pd.DataFrame, dict]:
+    """Read the dedicated index store for refreshes without loading equities."""
+    return _read(INDEX_PATH)
+
+
+def revision_label(revisions: tuple[str, ...]) -> str:
+    label = f"Prices {revisions[0][:12]} · Constituents {revisions[1][:12]}"
+    if len(revisions) == 3:
+        label += f" · Indices {revisions[2][:12]}"
+    return label
 
 
 @dataclass(frozen=True)
@@ -116,10 +136,17 @@ class MarketSnapshot:
     constituent_revision: str
     as_of: pd.Timestamp | None = None
     price_metadata: dict = field(default_factory=dict, compare=False, repr=False)
+    index_metadata: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
-    def revisions(self) -> tuple[str, str]:
+    def stock_revisions(self) -> tuple[str, str]:
         return self.price_revision, self.constituent_revision
+
+    @property
+    def revisions(self) -> tuple[str, ...]:
+        if self.index_metadata:
+            return (*self.stock_revisions, self.index_metadata["revision"])
+        return self.stock_revisions
 
     def symbols(self, indices: list[str] | None = None, as_of=None) -> set[str]:
         return {s for values in self.constituents(indices, as_of).values() for s in values}
@@ -142,7 +169,7 @@ class MarketSnapshot:
         for symbol, group in frame.groupby("symbol", sort=True):
             columns = ["Open", "High", "Low", "Close", "Volume"] + [c for c in QUALITY_COLUMNS if c in group]
             sub = group.set_index("date")[columns].sort_index()
-            sub.attrs = {"source_revisions": self.revisions, "equity_policy_version": EQUITY_POLICY_VERSION}
+            sub.attrs = {"source_revisions": self.stock_revisions, "equity_policy_version": EQUITY_POLICY_VERSION}
             if self.price_metadata.get("research_field_scopes"):
                 from research_acceptance import apply_field_scopes
 
@@ -158,7 +185,7 @@ class MarketSnapshot:
         if date is not None:
             frame = frame[frame.date.le(date)]
         result = accepted_equity_rows(frame)
-        result.attrs = {"source_revisions": self.revisions, "equity_policy_version": EQUITY_POLICY_VERSION}
+        result.attrs = {"source_revisions": self.stock_revisions, "equity_policy_version": EQUITY_POLICY_VERSION}
         return result
 
     def trading_calendar(self, as_of=None) -> pd.DatetimeIndex:
@@ -180,17 +207,24 @@ class MarketSnapshot:
         for symbol, group in frame.groupby("symbol", sort=True):
             series = group.set_index("date").Close.dropna().sort_index()
             series.name = symbol
-            series.attrs["source_revisions"] = self.revisions
+            series.attrs["source_revisions"] = self.revisions if series_type in INDEX_SERIES else self.stock_revisions
             result[symbol] = series
         return result
 
 
-def load_snapshot(as_of=None) -> MarketSnapshot:
+def load_snapshot(as_of=None, *, include_indices=True) -> MarketSnapshot:
     for _ in range(3):
-        before = file_token(PRICE_PATH), file_token(MEMBERSHIP_PATH)
+        paths = [PRICE_PATH, MEMBERSHIP_PATH]
+        if include_indices and INDEX_PATH.is_file():
+            paths.append(INDEX_PATH)
+        before = tuple(file_token(path) for path in paths)
         prices, pm = _read(PRICE_PATH)
         membership, cm = _read(MEMBERSHIP_PATH)
-        if before == (file_token(PRICE_PATH), file_token(MEMBERSHIP_PATH)):
+        im = {}
+        if include_indices and pm.get("split_from_revision") and INDEX_PATH in paths:
+            indices, im = _read(INDEX_PATH)
+            prices = pd.concat([prices, indices], ignore_index=True)
+        if before == tuple(file_token(path) for path in paths):
             return MarketSnapshot(
                 prices,
                 membership,
@@ -198,6 +232,7 @@ def load_snapshot(as_of=None) -> MarketSnapshot:
                 cm["revision"],
                 pd.Timestamp(as_of).normalize() if as_of is not None else None,
                 pm,
+                im,
             )
     raise RuntimeError("Market sources changed while creating a snapshot; retry")
 
@@ -270,9 +305,10 @@ def normalize_membership(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 @contextmanager
-def publisher_lock(timeout=30):
+def publisher_lock(timeout=30, *, dataset=None):
     """Serialize explicit publishers across processes; never silently steal a lock."""
-    path = PRICE_PATH.parent / ".market-publisher.lock"
+    filename = ".market-index-publisher.lock" if dataset == "indices" else ".market-publisher.lock"
+    path = PRICE_PATH.parent / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     while True:
@@ -291,7 +327,9 @@ def publisher_lock(timeout=30):
         path.unlink(missing_ok=True)
 
 
-def write_source(frame: pd.DataFrame, path: Path | str, metadata=None, expected_revision=None) -> str:
+def write_source(
+    frame: pd.DataFrame, path: Path | str, metadata=None, expected_revision=None, *, preserve_observations=False
+) -> str:
     """Atomic replacement with optimistic conflict detection (caller owns publisher lock)."""
     path = Path(path)
     if expected_revision is not None:
@@ -299,21 +337,31 @@ def write_source(frame: pd.DataFrame, path: Path | str, metadata=None, expected_
         accepted = json.loads(existing.get(b"market_data", b"{}")).get("revision")
         if accepted != expected_revision:
             raise RuntimeError(f"Concurrent update of {path.name}; reload before publishing")
-    if path.name == PRICE_PATH.name:
+    stock_file = path.name == PRICE_PATH.name
+    index_file = path.name == INDEX_PATH.name
+    if index_file and not frame.series_type.isin(INDEX_SERIES).all():
+        raise ValueError("The index parquet accepts only index prices and total-return indices")
+    if stock_file and (metadata or {}).get("split_from_revision") and frame.series_type.isin(INDEX_SERIES).any():
+        raise ValueError("Index series must be written to the index parquet")
+    if preserve_observations:
+        normalize_prices(frame)  # Validate the existing observations without rewriting their values or types.
+    elif stock_file:
         frame = normalize_prices(frame)
         frame, removed, repairs = prepare_publication(frame)
+        frame = normalize_prices(frame)
+    elif index_file:
         frame = normalize_prices(frame)
     else:
         frame = normalize_membership(frame)
     revision = uuid.uuid4().hex
     meta = dict(metadata or {})
-    if path.name == PRICE_PATH.name:
+    if stock_file and not preserve_observations:
         meta.update(equity_policy_version=EQUITY_POLICY_VERSION, session_calendar=calendar_provenance())
         meta["verified_repairs_applied"] = repairs
         meta["removed_holiday_placeholders"] = len(removed)
     meta.update(
         revision=revision,
-        schema_version=2 if path.name == PRICE_PATH.name else 1,
+        schema_version=2 if stock_file or index_file or preserve_observations else 1,
         generated_at=datetime.now(timezone.utc).isoformat(),
         rows=len(frame),
     )
@@ -327,6 +375,11 @@ def write_source(frame: pd.DataFrame, path: Path | str, metadata=None, expected_
         # Read back before exposing the revision.
         if read_footer(temporary).num_rows != len(frame):
             raise RuntimeError("Published row count differs")
+        if preserve_observations:
+            with open(temporary, "rb") as handle:
+                pd.testing.assert_frame_equal(
+                    pq.read_table(handle).to_pandas(), frame.reset_index(drop=True), check_dtype=False, check_exact=True
+                )
         # Arrow's metadata readers may hold Windows handles until cyclic GC.
         # Close those before replacement; retry transient sync/antivirus locks.
         import gc

@@ -20,7 +20,7 @@ Bootstrap script — run once (or when you want to refresh the TRI baseline).
    Source: RBI DBIE (https://dbie.rbi.org.in) — policy repo rate series.
    Falls back to a hardcoded approximate series if DBIE is unreachable.
 
-3. Publishes typed index_tri observations into data/screener_ohlcv.parquet.
+3. Publishes typed index_tri observations into data/market_indices.parquet.
 
 Run from the repo root:
     python scripts/build_dual_momentum_tri.py
@@ -214,15 +214,26 @@ def build_tri_parquet() -> None:
     if REPO_ROOT not in sys.path:
         sys.path.insert(0, REPO_ROOT)
     import market_data as md
-    from scripts.migrate_market_data import wide_series
+    from scripts.migrate_market_data import split_prices, wide_series
     from scripts.refresh_market_data import merge_observations
 
-    with md.publisher_lock():
-        snapshot = md.load_snapshot()
-        merged = merge_observations(snapshot.prices, wide_series(combined, "index_tri"))
-        md.write_source(
-            merged, md.PRICE_PATH, {"source": "NSE TRI CSV import"}, expected_revision=snapshot.price_revision
+    split_prices()
+    with md.publisher_lock(dataset="indices"):
+        indices, index_metadata = md.load_index_prices()
+        observations = wide_series(combined, "index_tri")
+        merged = merge_observations(indices, observations)
+        metadata = index_metadata.copy()
+        sources = dict(metadata.get("series_sources", {}))
+        sources.update({f"index_tri:{symbol}": "nse" for symbol in observations.symbol.unique()})
+        metadata.update(
+            series_sources=sources,
+            tri_source="NSE TRI CSV import",
+            tri_latest_dates={
+                name: str(day.date())
+                for name, day in merged[merged.series_type.eq("index_tri")].groupby("symbol").date.max().items()
+            },
         )
+        md.write_source(merged, md.INDEX_PATH, metadata, expected_revision=index_metadata["revision"])
     log.info(
         "Shared index TRI series published: %d rows × %d columns (%s to %s).",
         len(combined),

@@ -34,6 +34,8 @@ INDEX_TICKERS = {
     "Nifty Smallcap 250": "NIFTYSMLCAP250.NS",
     "Nifty Microcap 250": "NIFTYMICROCAP250.NS",
 }
+REQUIRED_BENCHMARKS = ("Nifty 50", "Nifty 100", "Nifty 500")
+DATASET_SERIES = {"stocks": {"equity", "etf_adjusted"}, "indices": {"index_price"}}
 
 
 class PublicationRejected(RuntimeError):
@@ -221,7 +223,7 @@ def price_coverage(prices, current, target_date):
     dates = observed.reindex(sorted(current)).dropna()
     benchmarks = eligible[eligible.series_type.eq("index_price")].groupby("symbol").date.max()
     missing_benchmarks = sorted(
-        name for name in ("Nifty 50", "Nifty 100", "Nifty 500") if name not in benchmarks or benchmarks[name] < target
+        name for name in REQUIRED_BENCHMARKS if name not in benchmarks or benchmarks[name] < target
     )
     return {
         "missing_target_symbols": missing,
@@ -232,6 +234,31 @@ def price_coverage(prices, current, target_date):
         "missing_target_benchmarks": missing_benchmarks,
         "publication_status": "partial" if missing or missing_benchmarks else "fresh",
     }
+
+
+def index_coverage(prices, target):
+    eligible = prices[prices.date.le(pd.Timestamp(target)) & prices.series_type.isin(md.INDEX_SERIES)]
+    latest = eligible.groupby(["series_type", "symbol"]).date.max()
+    dates = {
+        name: str(latest["index_price", name].date()) if ("index_price", name) in latest else None
+        for name in INDEX_TICKERS
+    }
+    return {
+        "index_latest_dates": dates,
+        "tri_latest_dates": {name: str(day.date()) for (kind, name), day in latest.items() if kind == "index_tri"},
+        "missing_target_benchmarks": sorted(name for name in REQUIRED_BENCHMARKS if dates.get(name) != target),
+        "publication_status": "fresh" if all(day == target for day in dates.values()) else "partial",
+    }
+
+
+def publication_coverage(prices, current, target, dataset=None):
+    if dataset == "indices":
+        return index_coverage(prices, target)
+    report = price_coverage(prices, current, target)
+    if dataset == "stocks":
+        report["missing_target_benchmarks"] = []
+        report["publication_status"] = "partial" if report["missing_target_symbols"] else "fresh"
+    return report
 
 
 def validate_publication(coverage, target, min_coverage=0.94):
@@ -249,16 +276,23 @@ def validate_publication(coverage, target, min_coverage=0.94):
         raise RuntimeError("Shared publication is incomplete: " + "; ".join(failures))
 
 
-def check_publication(target_date=None):
+def check_publication(target_date=None, dataset=None):
     """Check the accepted shared revision without downloading or writing data."""
-    snapshot = md.load_snapshot()
+    if dataset is None and md.INDEX_PATH.is_file():
+        dataset = "stocks"
     target = target_date or completed_session()
-    coverage = price_coverage(snapshot.prices, snapshot.symbols(as_of=target), target)
+    if dataset == "indices":
+        return index_coverage(md.load_index_prices()[0], target)
+    snapshot = md.load_snapshot(include_indices=dataset != "stocks")
+    coverage = publication_coverage(snapshot.prices, snapshot.symbols(as_of=target), target, dataset)
     validate_publication(coverage, target)
     return coverage
 
 
 def market_requests(snapshot, target, only_series=None):
+    indices = {ticker: (name, "index_price") for name, ticker in INDEX_TICKERS.items()}
+    if only_series == {"index_price"}:
+        return indices
     target_ts = pd.Timestamp(target)
     current = snapshot.symbols(as_of=target)
     # Preserve and refresh recent ex-members too; suspended/delisted histories remain stored.
@@ -266,11 +300,11 @@ def market_requests(snapshot, target, only_series=None):
     maxima = equities.groupby("symbol").date.max()
     active = set(maxima[maxima >= target_ts - pd.Timedelta(days=14)].index) | current
     requests = {f"{s}.NS": (s, "equity") for s in sorted(active) if not s.startswith("DUMMY")}
-    requests.update({ticker: (name, "index_price") for name, ticker in INDEX_TICKERS.items()})
+    requests.update(indices)
     from apps.dual_momentum.config import ETF_UNIVERSE
 
     requests.update({ticker: (ticker, "etf_adjusted") for ticker in ETF_UNIVERSE})
-    if only_series:
+    if only_series is not None:
         requests = {ticker: identity for ticker, identity in requests.items() if identity[1] in only_series}
     return requests
 
@@ -315,8 +349,32 @@ def validate_response(frame, requests, target, errors):
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=md.PRICE_COLUMNS)
 
 
+def compatible_append(previous, incoming):
+    """Check the most recent stored candle and its nearby overlap before joining price histories."""
+    prior = previous[previous.Volume.gt(0) | previous.series_type.eq("index_price")].sort_values("date").tail(3)
+    overlap = prior.merge(incoming, on="date", suffixes=("_old", "_new"))
+    if prior.empty or len(overlap) < min(2, len(prior)) or prior.date.max() not in set(overlap.date):
+        return incoming.iloc[:0]
+    tolerance = overlap.Close_old.abs().mul(1e-5).clip(lower=0.01)
+    if (overlap.Close_old - overlap.Close_new).abs().gt(tolerance).any():
+        return incoming.iloc[:0]
+    return incoming[incoming.date.gt(previous.date.max())]
+
+
 def fetch_history(
-    existing, requests, target, fetch, sources, pending_rebuild, force_full, emit, provider, unavailable_error=None
+    existing,
+    requests,
+    target,
+    fetch,
+    sources,
+    pending_rebuild,
+    force_full,
+    emit,
+    provider,
+    unavailable_error=None,
+    *,
+    queued=None,
+    compatible=None,
 ):
     """Validate one provider's response using the shared history-rebuild rules."""
     target_ts = pd.Timestamp(target)
@@ -338,18 +396,29 @@ def fetch_history(
         for symbol, kind in requests.values()
         if f"{kind}:{symbol}" in sources and sources[f"{kind}:{symbol}"] != provider
     }
-    switching_rows = pd.MultiIndex.from_frame(existing[["series_type", "symbol"]]).isin(source_changes)
-    if existing.loc[switching_rows, "date"].gt(target_ts).any():
+    latest = existing.groupby(["series_type", "symbol"]).date.max()
+    future_switches = {identity for identity in source_changes if latest.get(identity, target_ts) > target_ts}
+    if future_switches and queued is None:
         raise RuntimeError("A provider change must cover the latest stored session to preserve its adjustment basis")
     additions = []
     errors = {}
     retained = []
+    if future_switches:
+        for ticker, identity in requests.items():
+            if identity[::-1] in future_switches:
+                errors[ticker] = "Provider change must cover the latest stored observation"
+                retained.append(ticker)
+        requests = {ticker: identity for ticker, identity in requests.items() if ticker not in errors}
     # Group by each instrument's own coverage, not a global maximum.
     groups = {}
     coverage = existing.groupby(["series_type", "symbol"]).date.agg(["min", "max"])
     for ticker, (symbol, kind) in requests.items():
         bounds = coverage.loc[(kind, symbol)] if (kind, symbol) in coverage.index else None
-        if force_full or bounds is None or symbol in pending_rebuild or (kind, symbol) in source_changes:
+        if (
+            force_full
+            or bounds is None
+            or (queued is None and (symbol in pending_rebuild or (kind, symbol) in source_changes))
+        ):
             start = target_ts - pd.DateOffset(years=10)
             if bounds is not None:
                 start = min(start, bounds["min"])
@@ -369,22 +438,45 @@ def fetch_history(
             new = validate_response(new, batch, target, errors)
             corrections = revision_needs_full_history(existing, new)
             returned_identities = set(zip(new.series_type, new.symbol))
-            # Even identical overlap prices cannot prove two providers use
-            # the same adjustment convention across the entire history.
             corrections.update(source_changes & returned_identities)
-            corrections.update(
-                ("equity", symbol) for symbol in pending_rebuild if ("equity", symbol) in returned_identities
-            )
+            corrections.update(identity for identity in returned_identities if identity[1] in pending_rebuild)
+            if queued is not None and corrections and not force_full:
+                safe_appends = []
+                for identity in sorted(corrections & source_changes):
+                    kind, symbol = identity
+                    if symbol in pending_rebuild:
+                        continue
+                    old = existing.loc[existing.series_type.eq(kind) & existing.symbol.eq(symbol)]
+                    match = new.series_type.eq(kind) & new.symbol.eq(symbol)
+                    append = compatible_append(old, new[match])
+                    if not append.empty:
+                        compatible.add(identity)
+                        safe_appends.append(append)
+                        new = new[~match]
+                if safe_appends:
+                    corrections.difference_update(compatible)
+                    new = pd.concat([new, *safe_appends], ignore_index=True)
+            if corrections:
+                if queued is not None:
+                    unsafe = {identity for identity in corrections if latest.get(identity, target_ts) > target_ts}
+                    if unsafe:
+                        new = new[~pd.MultiIndex.from_frame(new[["series_type", "symbol"]]).isin(unsafe)]
+                        for kind, symbol in unsafe:
+                            errors[symbol] = "History correction must cover the latest stored observation"
+                        corrections.difference_update(unsafe)
             if corrections:
                 corrected = {ticker: identity for ticker, identity in batch.items() if identity[::-1] in corrections}
+                incremental = {
+                    identity: observations for identity, observations in new.groupby(["series_type", "symbol"])
+                }
                 oldest = existing[
                     pd.MultiIndex.from_frame(existing[["series_type", "symbol"]]).isin(corrections)
                 ].date.min()
                 if pd.Timestamp(start) <= oldest:
                     # The original request already covers all stored history.
-                    full, full_error = new.copy(), error
+                    full = new.copy()
                 else:
-                    full, full_error = fetch_once(
+                    full, _ = fetch_once(
                         corrected, str(min(oldest, target_ts - pd.DateOffset(years=10)).date()), target
                     )
                 full = validate_response(full, corrected, target, errors) if not full.empty else full
@@ -402,7 +494,9 @@ def fetch_history(
                     previous = previous_groups.get(identity, pd.DataFrame(columns=md.PRICE_COLUMNS))
                     replacement = replacement_groups.get(identity, pd.DataFrame(columns=md.PRICE_COLUMNS))
                     # A partial upstream response must not create an adjustment seam.
-                    if history_is_complete(previous, replacement):
+                    if history_is_complete(previous, replacement) and (
+                        queued is None or replacement.date.max() == target_ts
+                    ):
                         successful.add(identity)
                         rebuilt.add(symbol)
                 full = (
@@ -418,7 +512,17 @@ def fetch_history(
                 else:
                     new = new[~new.apply(lambda r: (r.series_type, r.symbol) in corrections, axis=1)]
                 for kind, symbol in bad:
-                    errors[symbol] = full_error or "adjusted-history correction incomplete; previous history retained"
+                    message = "adjusted-history correction incomplete; previous history retained"
+                    if queued is not None:
+                        queued.add(symbol)
+                        identity = (kind, symbol)
+                        if identity in previous_groups:
+                            append = compatible_append(previous_groups[identity], incremental[identity])
+                            if not append.empty:
+                                compatible.add(identity)
+                                new = pd.concat([new, append], ignore_index=True)
+                                message += "; compatible new prices appended"
+                    errors[symbol] = message
             returned = set(zip(new.symbol, new.series_type))
             for ticker, identity in batch.items():
                 if identity not in returned:
@@ -449,7 +553,39 @@ def refresh_prices(
     require_coverage=False,
     provider="dhan",
     fallback_fetch=None,
+    *,
+    dataset=None,
+    missing_only=False,
+    checkpoint=None,
 ):
+    if dataset is None and md.INDEX_PATH.is_file():
+        selected = set(only_series or {"equity", "index_price", "etf_adjusted"})
+        reports, failures = {}, {}
+        for name, kinds in DATASET_SERIES.items():
+            if selected & kinds:
+                try:
+                    reports[name] = refresh_prices(
+                        target_date,
+                        force_full,
+                        emit,
+                        fetch,
+                        selected & kinds,
+                        require_coverage,
+                        provider,
+                        fallback_fetch,
+                        dataset=name,
+                        missing_only=missing_only,
+                        checkpoint=checkpoint if name == "stocks" else None,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    emit("warning", f"{name.capitalize()} refresh failed: {exc}")
+                    failures[name] = exc
+        if not reports or ("stocks" in failures and require_coverage):
+            raise next(iter(failures.values()))
+        return (reports.get("stocks") or reports["indices"]) | {
+            "datasets": reports,
+            "dataset_errors": {name: str(exc) for name, exc in failures.items()},
+        }
     unavailable_error = None
     if fetch is None:
         if provider == "dhan":
@@ -468,24 +604,66 @@ def refresh_prices(
     adjustment_policy = getattr(fetch, "adjustment_policy", "yahoo_auto_adjust")
     target = target_date or completed_session()
     target_ts = pd.Timestamp(target)
-    with md.publisher_lock():
-        snapshot = md.load_snapshot()
-        existing = snapshot.prices
-        sources = dict(snapshot.price_metadata.get("series_sources", {}))
-        policies = dict(snapshot.price_metadata.get("series_adjustment_policies", {}))
+    with md.publisher_lock(dataset=dataset):
+        if dataset == "indices":
+            snapshot = None
+            existing, metadata = md.load_index_prices()
+        else:
+            snapshot = md.load_snapshot(include_indices=dataset != "stocks")
+            existing, metadata = snapshot.prices, snapshot.price_metadata
+        if dataset is not None and not metadata.get("split_from_revision"):
+            raise RuntimeError("Run scripts/migrate_market_data.py --split-prices before refreshing either dataset")
+        baseline_revision = metadata["revision"]
+        staged = pd.DataFrame(columns=existing.columns)
+        working_metadata = metadata
+        if checkpoint and not force_full and checkpoint.is_file():
+            try:
+                saved, saved_metadata = md._read(checkpoint)
+                if (
+                    saved_metadata.get("base_revision") == baseline_revision
+                    and saved_metadata.get("target_date") == target
+                ):
+                    staged = saved
+                    working_metadata = saved_metadata
+            except (OSError, RuntimeError, ValueError) as exc:
+                emit("warning", f"Could not reuse the stock recovery checkpoint: {exc}")
+        existing = merge_observations(existing, staged)
+        sources = dict(working_metadata.get("series_sources", {}))
+        policies = dict(working_metadata.get("series_adjustment_policies", {}))
+        latest_sources = dict(working_metadata.get("latest_series_sources", sources))
         for kind, symbol in existing[["series_type", "symbol"]].drop_duplicates().itertuples(index=False):
-            if kind != "cash_proxy":
+            if kind not in {"cash_proxy", "index_tri"}:
                 sources.setdefault(f"{kind}:{symbol}", "yahoo")
                 policies.setdefault(f"{kind}:{symbol}", "yahoo_auto_adjust")
-        pending_rebuild = set(existing.attrs.get("history_rebuild_required", []))
-        current = snapshot.symbols(as_of=target)
+        pending_rebuild = set(working_metadata.get("history_rebuild_required", []))
+        queued = set() if dataset else None
+        compatible = set()
+        current = snapshot.symbols(as_of=target) if snapshot is not None else set()
+        if dataset:
+            only_series = DATASET_SERIES[dataset] & set(only_series or DATASET_SERIES[dataset])
         requests = market_requests(snapshot, target, only_series)
+        requested = requests
+        if missing_only and not force_full:
+            requests = missing_requested_series(existing, requested, target)
         new, errors, retained, rebuilt = fetch_history(
-            existing, requests, target, fetch, sources, pending_rebuild, force_full, emit, provider, unavailable_error
+            existing,
+            requests,
+            target,
+            fetch,
+            sources,
+            pending_rebuild,
+            force_full,
+            emit,
+            provider,
+            unavailable_error,
+            queued=queued,
+            compatible=compatible,
         )
         for kind, symbol in new[["series_type", "symbol"]].drop_duplicates().itertuples(index=False):
-            sources[f"{kind}:{symbol}"] = provider
-            policies[f"{kind}:{symbol}"] = adjustment_policy
+            latest_sources[f"{kind}:{symbol}"] = provider
+            if (kind, symbol) not in compatible:
+                sources[f"{kind}:{symbol}"] = provider
+                policies[f"{kind}:{symbol}"] = adjustment_policy
         merged = merge_observations(existing, new)
         provider_diagnostics = {provider: dict(errors)}
         fallback_requests = {}
@@ -494,6 +672,7 @@ def refresh_prices(
             fallback_requests = missing_requested_series(merged, requests, target)
             if fallback_requests:
                 emit("info", f"Trying Yahoo fallback for {len(fallback_requests)} unresolved series")
+                fallback_compatible = set()
                 fallback, fallback_errors, _, fallback_rebuilt = fetch_history(
                     merged,
                     fallback_requests,
@@ -504,6 +683,8 @@ def refresh_prices(
                     force_full,
                     emit,
                     "yahoo",
+                    queued=queued,
+                    compatible=fallback_compatible,
                 )
                 provider_diagnostics["yahoo"] = dict(fallback_errors)
                 # A stale fallback must not overwrite a newer accepted Dhan observation.
@@ -517,8 +698,10 @@ def refresh_prices(
                     ticker for ticker, (symbol, kind) in fallback_requests.items() if (kind, symbol) in improved
                 )
                 for kind, symbol in improved:
-                    sources[f"{kind}:{symbol}"] = "yahoo"
-                    policies[f"{kind}:{symbol}"] = "yahoo_auto_adjust"
+                    latest_sources[f"{kind}:{symbol}"] = "yahoo"
+                    if (kind, symbol) not in fallback_compatible:
+                        sources[f"{kind}:{symbol}"] = "yahoo"
+                        policies[f"{kind}:{symbol}"] = "yahoo_auto_adjust"
                 rebuilt.update(fallback_rebuilt & {symbol for kind, symbol in improved})
                 merged = merge_observations(merged, fallback)
                 new = pd.concat([new, fallback], ignore_index=True).drop_duplicates(
@@ -531,10 +714,22 @@ def refresh_prices(
                         errors.pop(ticker, None)
                         errors.pop(symbol, None)
                 retained = [ticker for ticker in retained if ticker in unresolved]
-        if new.empty:
+        if new.empty and staged.empty:
+            if checkpoint and queued:
+                md.write_source(
+                    staged,
+                    checkpoint,
+                    working_metadata
+                    | {
+                        "base_revision": baseline_revision,
+                        "target_date": target,
+                        "history_rebuild_required": sorted(pending_rebuild | queued),
+                    },
+                    preserve_observations=True,
+                )
             raise PublicationRejected(
                 "Shared refresh returned no accepted observations; prior files retained",
-                price_coverage(existing, current, target),
+                publication_coverage(existing, current, target, dataset),
                 errors,
                 provider_diagnostics,
             )
@@ -566,14 +761,16 @@ def refresh_prices(
             }
         merged, removed, repairs = prepare_publication(merged)
         merged = md.normalize_prices(merged)
+        if dataset == "indices" and merged[md.PRICE_COLUMNS].equals(md.normalize_prices(existing)[md.PRICE_COLUMNS]):
+            raise PublicationRejected(
+                "Index refresh returned no changed observations",
+                index_coverage(existing, target),
+                errors,
+                provider_diagnostics,
+            )
         # Embed actual coverage, not just the requested date, in this same file.
-        coverage_report = price_coverage(merged, current, target)
-        if require_coverage:
-            try:
-                validate_publication(coverage_report, target)
-            except RuntimeError as exc:
-                raise PublicationRejected(str(exc), coverage_report, errors, provider_diagnostics) from exc
-        missing = coverage_report["missing_target_symbols"]
+        coverage_report = publication_coverage(merged, current, target, dataset)
+        missing = coverage_report.get("missing_target_symbols", [])
         report = {
             "target_date": target,
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
@@ -584,31 +781,46 @@ def refresh_prices(
             "provider_diagnostics": provider_diagnostics,
             "fallback_requested_series": sorted(fallback_requests),
             "fallback_accepted_series": fallback_accepted,
-            "missing_target_series": sorted(missing_requested_series(merged, requests, target)),
+            "missing_target_series": sorted(missing_requested_series(merged, requested, target)),
             "adjustment_policy": "per_series; see series_adjustment_policies",
             "series_sources": sources,
             "series_adjustment_policies": policies,
+            "latest_series_sources": latest_sources,
             "source": "shared publisher",
-            "constituent_revision": snapshot.constituent_revision,
-            "history_rebuild_required": sorted(pending_rebuild - rebuilt),
+            "constituent_revision": snapshot.constituent_revision if snapshot is not None else None,
+            "history_rebuild_required": sorted((pending_rebuild | (queued or set())) - rebuilt),
             "cleanup_removed_holiday_rows": len(removed),
             "cleanup_verified_repairs": repairs,
         }
         report.update(coverage_report)
-        report["equity_observation_policy"] = observation_diagnostics(merged)
-        diagnostics = report["equity_observation_policy"]
-        emit(
-            "info",
-            f"Retained {diagnostics['excluded_rows']:,} uncertain equity prices for review; "
-            f"{diagnostics['nonflat_zero_volume_rows']:,} zero-volume candles are non-flat and need source review",
-        )
+        if require_coverage and dataset != "indices":
+            try:
+                validate_publication(coverage_report, target)
+            except RuntimeError as exc:
+                if checkpoint:
+                    accepted = merge_observations(staged, new)
+                    md.write_source(
+                        accepted,
+                        checkpoint,
+                        report | {"base_revision": baseline_revision},
+                        preserve_observations=True,
+                    )
+                raise PublicationRejected(str(exc), coverage_report, errors, provider_diagnostics) from exc
+        if dataset != "indices":
+            diagnostics = report["equity_observation_policy"] = observation_diagnostics(merged)
+            emit(
+                "info",
+                f"Retained {diagnostics['excluded_rows']:,} uncertain equity prices for review; "
+                f"{diagnostics['nonflat_zero_volume_rows']:,} zero-volume candles are non-flat and need source review",
+            )
         report.update(cash_metadata)
-        revision = md.write_source(merged, md.PRICE_PATH, report, expected_revision=snapshot.price_revision)
+        path = md.INDEX_PATH if dataset == "indices" else md.PRICE_PATH
+        revision = md.write_source(merged, path, metadata | report, expected_revision=baseline_revision)
+        if checkpoint:
+            checkpoint.unlink(missing_ok=True)
         emit(
             "warning" if report["publication_status"] == "partial" else "success",
-            f"Published price revision {revision[:12]}; "
-            f"{coverage_report['target_session_symbol_count']}/{len(current)} constituents cover {target}; "
-            f"{len(coverage_report['missing_target_benchmarks'])} benchmarks lack target-session prices",
+            f"Published {path.name} revision {revision[:12]} for {target}",
         )
         return report | {"revision": revision}
 

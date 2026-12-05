@@ -139,7 +139,8 @@ def _apply_entry_ranking(
             for index in entries:
                 decision = pd.Timestamp(ranked.at[index, "Decision_Date"])
                 stock_return = _value_at_or_before(stock_returns, decision)
-                benchmark_return = _value_at_or_before(benchmark_returns, decision)
+                benchmark_value = benchmark_returns.get(decision, np.nan)
+                benchmark_return = float(benchmark_value) if np.isfinite(benchmark_value) else None
                 diagnostics = dict(ranked.at[index, "Diagnostics"] or {})
                 diagnostics.update(
                     {
@@ -591,7 +592,7 @@ def run_quant_portfolio(
     nav = pd.DataFrame(index=daily.index)
     nav["Quant Portfolio"] = daily["Portfolio_Value"] / config.initial_capital * 100
     for name, series in (benchmarks or {}).items():
-        aligned = pd.Series(series).reindex(nav.index).ffill().dropna()
+        aligned = pd.Series(series).reindex(nav.index).dropna()
         if not aligned.empty:
             nav[name] = aligned / aligned.iloc[0] * 100
     decision_df = pd.DataFrame(

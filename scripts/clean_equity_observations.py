@@ -24,7 +24,7 @@ def sha256(path):
 def cleanup(output="outputs/equity_policy_v2", apply=False):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    snapshot = md.load_snapshot()
+    snapshot = md.load_snapshot(include_indices=False)
     original = snapshot.prices
     source_token = md.file_token(md.PRICE_PATH)
     original_sha = sha256(md.PRICE_PATH)
@@ -84,7 +84,7 @@ def cleanup(output="outputs/equity_policy_v2", apply=False):
             }
             # The canonical writer repeats the same idempotent transformation.
             revision = md.write_source(original, md.PRICE_PATH, metadata, expected_revision=snapshot.price_revision)
-            accepted = md.load_snapshot().prices
+            accepted = md.load_snapshot(include_indices=False).prices
             pd.testing.assert_frame_equal(accepted[md.PRICE_COLUMNS], planned[md.PRICE_COLUMNS])
             report.update(
                 applied=True, output_revision=revision, output_sha256=sha256(md.PRICE_PATH), archive=str(archive)

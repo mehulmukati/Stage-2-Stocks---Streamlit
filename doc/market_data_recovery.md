@@ -28,22 +28,22 @@ GitHub schedules can be delayed or dropped; these are independent recovery chanc
 not a guarantee of exact execution times. See
 [GitHub's scheduling limitations](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
 
-Before contacting the vendor, the runner checks accepted target-session coverage.
-At least 94% of current stocks and all three core benchmarks (Nifty 50, Nifty 100,
-Nifty 500) must cover the target for publication. Passing this gate does not stop
-recovery: within the retry window, later runs still seek every requested stock,
-ETF and price index. Constituent verification, downloads and writes are skipped
-only when all requested series already cover the target. After the retry window,
-passing coverage is accepted with remaining gaps explicitly recorded.
+The runner checks stock and index freshness independently before contacting
+vendors. Stock publication requires at least 94% of current constituents.
+Each valid index update can publish independently. A missing Nifty 50,
+Nifty 100, or Nifty 500 close is reported as an index recovery failure.
+During the retry window, subsequent attempts seek unresolved series even after
+the stock gate passes. The diagnostic report records any remaining gaps.
 
-When any series is missing, the runner verifies constituents once and invokes the
-shared price publisher once. Dhan is attempted first; yfinance then retries series
+The stock step verifies membership when it needs to refresh prices.
+Dhan is attempted first in each step. Yahoo Finance retries series
 still missing usable target-session data. Yahoo's adapter retries incomplete
 responses twice. A Dhan authentication or connection failure also permits fallback.
-Provider switches require complete compatible history; stale fallback cannot
-replace newer accepted prices. Validation happens before the atomic,
-revision-checked price write. A rejected price response preserves the previous
-price file. A valid fallback publication can be committed even if token renewal
+When a provider switches, matching recent observations can support an append.
+Incompatible joins require history repair. Validation precedes each atomic
+write. A stock candidate below the gate is checkpointed for the same session
+and stock revision. The workflow commits valid changes from either dataset
+before it reports the overall outcome. A valid fallback publication can be committed even if token renewal
 failed; that failure still raises its separate alert and fails the workflow.
 The workflow concurrency group serializes scheduled publications. A conflicting Git
 push fails rather than overwriting newer repository changes.
@@ -91,7 +91,7 @@ preserved; a date that was following the latest session advances with that sessi
 | Flow | Upstream requests | Shared writes |
 | --- | --- | --- |
 | All requested series current / exhausted window with accepted coverage | None | None |
-| Any requested series missing / scheduled recovery within window | One constituent verification, Dhan calls, then Yahoo for unresolved series | Validated atomic price publication, then Git commit |
+| Requested series missing within the retry window | Stock membership verification as needed, Dhan, then Yahoo for unresolved series | Accepted changes per dataset and stock checkpoint when coverage is below 94% |
 | Page open / periodic revision check | None | None |
 | Automatic screener recalculation | None | None; revision-keyed result cache only |
 | Final failed attempt | GitHub issue API; no extra vendor retry | Diagnostic artifact and one deduplicated alert |

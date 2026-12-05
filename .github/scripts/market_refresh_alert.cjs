@@ -28,14 +28,17 @@ module.exports = async ({ github, context, core }) => {
     return;
   }
   const target = report.target_date || 'target could not be determined';
-  core.setFailed(`Final recovery failed for ${target}; previous accepted prices remain in use.`);
+  core.setFailed(`Final recovery left market data incomplete for ${target}.`);
   const title = `Market data refresh failed: ${target}`;
   if (alerts.some(issue => issue.title === title)) {
     core.warning(`An alert already exists for ${target}; no duplicate notification created.`);
     return;
   }
   const missing = report.missing_target_symbols || [];
-  const body = `${marker}\nThe final scheduled recovery attempt failed. Previous accepted prices remain in use.\n\n` +
+  const datasets = report.datasets || {};
+  const outcomes = Object.entries(datasets).map(([name, result]) => `- ${name}: ${result.status}\n`).join('');
+  const body = `${marker}\nThe final scheduled recovery attempt left market data incomplete.\n\n` +
+    outcomes +
     `- Expected session: ${target}\n` +
     `- Latest accepted price date: ${report.max_price_date || 'unavailable'}\n` +
     `- Current stocks covering target: ${report.target_session_symbol_count || 0}/${report.current_symbol_count || 'unknown'}\n` +

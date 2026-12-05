@@ -38,6 +38,7 @@ def market(tmp_path, monkeypatch):
     prices = tmp_path / "data" / "screener_ohlcv.parquet"
     membership = tmp_path / "data" / "constituents.parquet"
     monkeypatch.setattr(md, "PRICE_PATH", prices)
+    monkeypatch.setattr(md, "INDEX_PATH", prices.parent / "market_indices.parquet")
     monkeypatch.setattr(md, "MEMBERSHIP_PATH", membership)
     days = pd.bdate_range("2025-01-01", periods=350)
     rows = []

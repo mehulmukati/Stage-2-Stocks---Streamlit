@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     # Environment secrets are read at job start, after the shared concurrency lock.
     environment: market-data
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,30 +72,72 @@ jobs:
           DHAN_GITHUB_ENVIRONMENT: market-data
         run: python scripts/renew_dhan_token.py --github
 
-      - name: Recover target session until all requested series are current
-        id: recovery
+      - name: Seed the separate stock and index files
+        id: price_layout
         if: always() && !cancelled() && steps.dependencies.outcome == 'success' && github.event.schedule != '35 1,7,13,19 * * *'
+        env:
+          RECOVERY_RUN_CREATED_AT: ${{ steps.clock.outputs.result }}
+        run: |
+          python scripts/recover_market_data.py --plan-only
+          if [ ! -f data/market_indices.parquet ]; then
+            python scripts/migrate_market_data.py --split-prices
+          fi
+
+      - name: Restore accepted stock observations from an earlier attempt
+        if: always() && !cancelled() && steps.price_layout.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: outputs/stock_refresh_pending.parquet
+          key: stock-recovery-v1-${{ steps.price_layout.outputs.target_date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: stock-recovery-v1-${{ steps.price_layout.outputs.target_date }}-
+
+      - name: Recover index prices
+        id: indices
+        timeout-minutes: 8
+        if: always() && !cancelled() && steps.price_layout.outcome == 'success'
         env:
           RECOVERY_RUN_CREATED_AT: ${{ steps.clock.outputs.result }}
           DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
           # Prefer the newly persisted token; on renewal failure the publisher can fall back to Yahoo.
           DHAN_ACCESS_TOKEN: ${{ env.DHAN_ACCESS_TOKEN || secrets.DHAN_ACCESS_TOKEN }}
-        run: python scripts/recover_market_data.py
+        run: python scripts/recover_market_data.py --dataset indices
 
-      - name: Commit refreshed parquet
-        if: always() && !cancelled() && steps.recovery.outcome == 'success'
+      - name: Recover stock prices
+        id: stocks
+        timeout-minutes: 32
+        if: always() && !cancelled() && steps.price_layout.outcome == 'success'
+        env:
+          RECOVERY_RUN_CREATED_AT: ${{ steps.clock.outputs.result }}
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          DHAN_ACCESS_TOKEN: ${{ env.DHAN_ACCESS_TOKEN || secrets.DHAN_ACCESS_TOKEN }}
+        run: python scripts/recover_market_data.py --dataset stocks
+
+      - name: Commit accepted stock and index revisions
+        if: always() && !cancelled() && steps.price_layout.outcome == 'success'
         run: |
-          if git diff --quiet -- data/screener_ohlcv.parquet data/constituents.parquet; then
-            echo "No screener parquet changes to commit."
-            exit 0
-          fi
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/screener_ohlcv.parquet data/constituents.parquet
+          git add data/screener_ohlcv.parquet data/market_indices.parquet data/constituents.parquet
+          if git diff --cached --quiet; then
+            echo "No accepted parquet changes to commit."
+            exit 0
+          fi
           git commit -m "data: refresh shared market sources" \
-            -m "Daily full-history publication for all app sections after market close."
+            -m "Publish accepted stock, index, and constituent revisions."
           git push
+
+      - name: Save accepted stock observations for the next retry
+        if: always() && !cancelled() && steps.price_layout.outcome == 'success' && hashFiles('outputs/stock_refresh_pending.parquet') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: outputs/stock_refresh_pending.parquet
+          key: stock-recovery-v1-${{ steps.price_layout.outputs.target_date }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report stock and index recovery outcomes
+        if: always() && !cancelled() && steps.price_layout.outcome == 'success'
+        env:
+          RECOVERY_RUN_CREATED_AT: ${{ steps.clock.outputs.result }}
+        run: python scripts/recover_market_data.py --combine-reports
 
       - name: Preserve recovery diagnostics
         if: always()
@@ -104,6 +146,8 @@ jobs:
           name: market-refresh-${{ github.run_id }}
           path: |
             outputs/market_refresh_status.json
+            outputs/market_refresh_stocks.json
+            outputs/market_refresh_indices.json
             outputs/dhan_token_status.json
           if-no-files-found: warn
           retention-days: 14

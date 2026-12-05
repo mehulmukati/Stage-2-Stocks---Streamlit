@@ -191,9 +191,15 @@ def test_workflow_uses_fresh_environment_secret_and_serializes_all_slots():
     assert "environment: market-data" in text
     assert 'cron: "35 1,7,13,19 * * *"' in text
     assert "group: shared-market-publisher" in text
-    download = text.split("- name: Recover target session", 1)[1].split("- name:", 1)[0]
-    assert "DHAN_ACCESS_TOKEN: ${{ env.DHAN_ACCESS_TOKEN || secrets.DHAN_ACCESS_TOKEN }}" in download
-    assert "steps.dependencies.outcome == 'success'" in download
+    seed = text.split("- name: Seed the separate stock and index files", 1)[1].split("- name:", 1)[0]
+    assert "steps.dependencies.outcome == 'success'" in seed
+    for dataset in ("stock", "index"):
+        download = text.split(f"- name: Recover {dataset} prices", 1)[1].split("- name:", 1)[0]
+        assert "DHAN_ACCESS_TOKEN: ${{ env.DHAN_ACCESS_TOKEN || secrets.DHAN_ACCESS_TOKEN }}" in download
+        assert "steps.price_layout.outcome == 'success'" in download
+    publish = text.split("- name: Commit accepted stock and index revisions", 1)[1].split("- name:", 1)[0]
+    assert "always()" in publish
+    assert "data/screener_ohlcv.parquet data/market_indices.parquet" in publish
     assert "dhan_token_recovery.json" in text
 
 

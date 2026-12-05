@@ -146,18 +146,18 @@ def build_breadth_score_history(ohlcv: pd.DataFrame, calendar=None) -> pd.DataFr
 def load_breadth_score_history(snapshot=None) -> tuple[pd.DataFrame, bool]:
     """Load scores from memory/disk, rebuilding only after OHLCV changes."""
     global _score_history_memory
-    snapshot = snapshot or shared_market.load_snapshot()
+    snapshot = snapshot or shared_market.load_snapshot(include_indices=False)
     fingerprint = {
         "version": BREADTH_CACHE_VERSION,
         "policy": EQUITY_POLICY_VERSION,
-        "revisions": list(snapshot.revisions),
+        "revisions": list(snapshot.stock_revisions),
     }
     with _score_history_lock:
         if _score_history_memory is not None and _score_history_memory[0] == fingerprint:
             return _score_history_memory[1], True
         ohlcv = snapshot.equity_prices()
         scores = build_breadth_score_history(ohlcv, snapshot.trading_calendar())
-        scores.attrs["source_revisions"] = snapshot.revisions
+        scores.attrs["source_revisions"] = snapshot.stock_revisions
         _score_history_memory = (fingerprint, scores)
         return scores, False
 

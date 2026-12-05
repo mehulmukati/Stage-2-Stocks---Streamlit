@@ -11,7 +11,7 @@ import data
 
 def test_momentum_memory_cache_is_rebuilt_when_calculation_changes(monkeypatch):
     snapshot = SimpleNamespace(revisions=("prices", "membership"), constituents=lambda: {"X": ["A"]})
-    monkeypatch.setattr(data.shared_market, "load_snapshot", lambda *_: snapshot)
+    monkeypatch.setattr(data.shared_market, "load_snapshot", lambda *args, **kwargs: snapshot)
     revision = ["old"]
     monkeypatch.setattr(data, "calculation_revision", lambda: revision[0])
     calls = []

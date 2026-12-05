@@ -164,7 +164,7 @@ def test_breadth_coverage_matches_runtime_coverage_across_gaps_and_window_edges(
 def test_policy_change_recalculates_existing_score_cache_without_a_new_parquet(monkeypatch):
     snapshot = snapshot_for({"A": rising(300)})
     target = str(snapshot.as_of.date())
-    monkeypatch.setattr(md, "load_snapshot", lambda *a: snapshot)
+    monkeypatch.setattr(md, "load_snapshot", lambda *args, **kwargs: snapshot)
     monkeypatch.setattr(
         data,
         "_score_cache",

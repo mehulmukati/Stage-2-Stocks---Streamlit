@@ -84,7 +84,9 @@ def parse_candles(payload, symbol, kind, start, target):
         )
     )
     frame = frame[frame.date.between(pd.Timestamp(start), pd.Timestamp(target))]
-    frame = md.normalize_prices(frame)
+    # Repeated copies of the same candle are harmless. Conflicting candles on
+    # one session still fail normalized-price validation.
+    frame = md.normalize_prices(frame.drop_duplicates())
     numeric = frame[["Open", "High", "Low", "Close", "Volume"]]
     if not np.isfinite(numeric.to_numpy()).all():
         raise ValueError("Non-finite daily candle values")
@@ -114,6 +116,7 @@ class DhanDownloader:
         self.master = None
         self.last_request = 0.0
         self.errors = {}
+        self.stopped = None
 
     def _load_master(self):
         try:
@@ -159,6 +162,8 @@ class DhanDownloader:
             return parse_candles(payload, symbol, kind, start, target)
 
     def __call__(self, instruments, start, target):
+        if self.stopped:
+            raise RuntimeError(self.stopped)
         if self.master is None:
             self._load_master()
         frames = []
@@ -172,6 +177,12 @@ class DhanDownloader:
                 self.errors.pop(ticker, None)
             except ValueError as exc:
                 self.errors[ticker] = str(exc)
+            except RuntimeError as exc:
+                self.stopped = str(exc)
+                if not frames:
+                    raise
+                self.errors[ticker] = self.stopped
+                break
         result = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=md.PRICE_COLUMNS)
         failures = [f"{ticker}: {self.errors[ticker]}" for ticker in instruments if ticker in self.errors]
         return result, "; ".join(failures[:10]) or None

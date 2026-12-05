@@ -1035,7 +1035,7 @@ def _live_signal_inputs(idx_options: list[str]) -> dict:
         "min_history": int(min_history),
         "minimum_median_volume": int(minimum_median_volume),
         "max_stale_sessions": int(max_stale_sessions),
-        "source_revisions": shared_market.source_revisions(),
+        "source_revisions": shared_market.market_source_revisions(),
         "min_annual_return": float(ls_min_annual_return),
         "pct_from_52w_high": float(ls_pct_from_52w_high),
         "max_circuits": int(ls_max_circuits),
@@ -1117,6 +1117,7 @@ def _run_signal(params: dict) -> dict:
         "actual_latest_date": benchmark_load.actual_latest_date,
         "status": benchmark_load.status,
         "missing": benchmark_load.missing,
+        "latest_dates": benchmark_load.latest_dates,
     }
     symbol_data_all = ohlcv.symbol_data
     if not symbol_data_all:
@@ -1465,7 +1466,7 @@ def live_signal_results(params: dict) -> None:
         return
     if result and (
         result.get("live_signal_version") != _LIVE_SIGNAL_VERSION
-        or result.get("data_freshness", {}).get("source_revisions") != shared_market.source_revisions()
+        or result.get("data_freshness", {}).get("source_revisions") != shared_market.market_source_revisions()
         or result.get("data_freshness", {}).get("equity_policy_version") != shared_market.EQUITY_POLICY_VERSION
     ):
         result = None
@@ -1540,6 +1541,12 @@ def live_signal_results(params: dict) -> None:
             if benchmark_missing:
                 benchmark_text += " · missing: " + ", ".join(benchmark_missing)
             st.caption(benchmark_text)
+            if benchmark_missing and benchmark.get("latest_dates"):
+                last_dates = benchmark["latest_dates"]
+                st.caption(
+                    "Last available closes for missing benchmarks: "
+                    + ", ".join(f"{name} ({last_dates.get(name) or 'unavailable'})" for name in benchmark_missing)
+                )
 
     if replay_date := result.get("replay_date"):
         st.button(

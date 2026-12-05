@@ -10,12 +10,62 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import market_data as md
+
+
+def split_prices():
+    """Partition the published revision without downloading or cleaning it again."""
+    with md.publisher_lock():
+        snapshot = md.load_snapshot(include_indices=False)
+        metadata = snapshot.price_metadata
+        if metadata.get("split_from_revision"):
+            if not md.INDEX_PATH.is_file():
+                raise RuntimeError("The split index file is missing. Restore it from the published revision.")
+            return
+
+        is_index = snapshot.prices.series_type.isin(md.INDEX_SERIES)
+        if not is_index.any():
+            raise RuntimeError("No index history in the published revision to migrate")
+
+        for path, rows, dataset in (
+            (md.INDEX_PATH, snapshot.prices[is_index], "indices"),
+            (md.PRICE_PATH, snapshot.prices[~is_index], "stocks"),
+        ):
+            identities = {
+                f"{kind}:{symbol}" for kind, symbol in rows[["series_type", "symbol"]].itertuples(index=False)
+            }
+            partition_metadata = metadata | {"split_from_revision": snapshot.price_revision, "dataset": dataset}
+            for key in ("series_sources", "series_adjustment_policies", "latest_series_sources"):
+                if key in metadata:
+                    partition_metadata[key] = {k: v for k, v in metadata[key].items() if k in identities}
+            if dataset == "indices":
+                partition_metadata = {
+                    key: partition_metadata[key]
+                    for key in (
+                        "split_from_revision",
+                        "dataset",
+                        "source",
+                        "series_sources",
+                        "series_adjustment_policies",
+                        "latest_series_sources",
+                    )
+                    if key in partition_metadata
+                }
+            lock = md.publisher_lock(dataset="indices") if dataset == "indices" else nullcontext()
+            with lock:
+                md.write_source(
+                    rows.reset_index(drop=True),
+                    path,
+                    partition_metadata,
+                    expected_revision=snapshot.price_revision if dataset == "stocks" else None,
+                    preserve_observations=True,
+                )
 
 
 def wide_series(frame, series_type):
@@ -167,7 +217,11 @@ def migrate(root, effective_date=None, effective_source=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--split-prices", action="store_true", help="Split an existing shared price publication")
     parser.add_argument("--effective-date")
     parser.add_argument("--effective-source")
     args = parser.parse_args()
-    migrate(md.ROOT, args.effective_date, args.effective_source)
+    if args.split_prices:
+        split_prices()
+    else:
+        migrate(md.ROOT, args.effective_date, args.effective_source)
