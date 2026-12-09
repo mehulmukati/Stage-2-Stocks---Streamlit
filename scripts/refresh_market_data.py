@@ -396,8 +396,10 @@ def fetch_history(
         for symbol, kind in requests.values()
         if f"{kind}:{symbol}" in sources and sources[f"{kind}:{symbol}"] != provider
     }
-    latest = existing.groupby(["series_type", "symbol"]).date.max()
-    future_switches = {identity for identity in source_changes if latest.get(identity, target_ts) > target_ts}
+    latest_stored_by_series = existing.groupby(["series_type", "symbol"]).date.max()
+    future_switches = {
+        identity for identity in source_changes if latest_stored_by_series.get(identity, target_ts) > target_ts
+    }
     if future_switches and queued is None:
         raise RuntimeError("A provider change must cover the latest stored session to preserve its adjustment basis")
     additions = []
@@ -458,7 +460,11 @@ def fetch_history(
                     new = pd.concat([new, *safe_appends], ignore_index=True)
             if corrections:
                 if queued is not None:
-                    unsafe = {identity for identity in corrections if latest.get(identity, target_ts) > target_ts}
+                    unsafe = {
+                        identity
+                        for identity in corrections
+                        if latest_stored_by_series.get(identity, target_ts) > target_ts
+                    }
                     if unsafe:
                         new = new[~pd.MultiIndex.from_frame(new[["series_type", "symbol"]]).isin(unsafe)]
                         for kind, symbol in unsafe:
@@ -533,9 +539,9 @@ def fetch_history(
                     observations = new[new.symbol.eq(symbol) & new.series_type.eq(kind)]
                     if kind != "index_price":
                         observations = observations[observations.Volume.gt(0)]
-                    latest = observations.date.max()
-                    if pd.isna(latest) or latest < target_ts:
-                        available = str(latest.date()) if pd.notna(latest) else "none"
+                    latest_returned_date = observations.date.max()
+                    if pd.isna(latest_returned_date) or latest_returned_date < target_ts:
+                        available = str(latest_returned_date.date()) if pd.notna(latest_returned_date) else "none"
                         errors.setdefault(ticker, f"no tradable {target} observation; latest returned: {available}")
             if not new.empty:
                 additions.append(new)

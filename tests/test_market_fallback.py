@@ -50,6 +50,35 @@ def fallback_market(market, monkeypatch):
     return frame, target, indices
 
 
+def test_later_batch_correction_preserves_newer_stored_history(market):
+    frame, _, days = market
+    target = days[-2]
+    # Different last stored dates put A and B in successive fetch batches.
+    existing = frame[frame.symbol.eq("B") | (frame.symbol.eq("A") & frame.date.lt(target))]
+    response = frame[frame.symbol.isin(["A", "B"])].copy()
+    response.loc[response.symbol.eq("B"), ["Open", "High", "Low", "Close"]] *= 0.5
+    provider = Provider(response)
+    additions, errors, retained, _ = publisher.fetch_history(
+        existing,
+        {"A.NS": ("A", "equity"), "B.NS": ("B", "equity")},
+        str(target.date()),
+        provider,
+        {},
+        set(),
+        False,
+        lambda *_: None,
+        "dhan",
+        queued=set(),
+        compatible=set(),
+    )
+
+    assert [list(requests) for requests, _, _ in provider.calls] == [["A.NS"], ["B.NS"]]
+    assert set(additions.symbol) == {"A"}
+    assert additions.date.max() == target
+    assert errors["B"] == "History correction must cover the latest stored observation"
+    assert retained == ["B.NS"]
+
+
 def test_fallback_fills_only_unresolved_series_and_preserves_primary_quotes(fallback_market):
     frame, target, indices = fallback_market
     primary = Provider(add_quotes(frame[frame.symbol.ne("LOWVOL")], target, ["A"] + indices))
